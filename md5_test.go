@@ -151,6 +151,112 @@ func TestRunNoMatch(t *testing.T) {
 	}
 }
 
+func TestMD5x8MatchesStdlib(t *testing.T) {
+	lanes := []string{
+		"",
+		"a",
+		"abc",
+		"hello",
+		strings.Repeat("x", 15),
+		strings.Repeat("y", 31),
+		strings.Repeat("z", 49),
+		strings.Repeat("q", 50),
+	}
+	var data []byte
+	var off, ln [8]int
+	for i, s := range lanes {
+		off[i] = len(data)
+		ln[i] = len(s)
+		data = append(data, s...)
+	}
+	for i, s := range lanes {
+		ref := md5.Sum([]byte(s))
+		mask := md5x8Match(data, &off, &ln, ref)
+		if mask&(1<<uint(i)) == 0 {
+			t.Fatalf("lane %d (%q) not set, mask=%08b", i, s, mask)
+		}
+		if bits := mask &^ (1 << uint(i)); bits != 0 {
+			t.Fatalf("lane %d unexpected extra bits %08b", i, bits)
+		}
+	}
+	none := md5.Sum([]byte("not-in-the-group"))
+	if mask := md5x8Match(data, &off, &ln, none); mask != 0 {
+		t.Fatalf("unexpected mask %08b", mask)
+	}
+}
+
+func benchLanes() ([]byte, [8]int, [8]int) {
+	var data []byte
+	var off, ln [8]int
+	for i := 0; i < 8; i++ {
+		s := strings.Repeat("a", 8+i)
+		off[i] = len(data)
+		ln[i] = len(s)
+		data = append(data, s...)
+	}
+	return data, off, ln
+}
+
+func BenchmarkMD5x8Kernel(b *testing.B) {
+	data, off, ln := benchLanes()
+	ref := md5.Sum([]byte("missing"))
+	b.SetBytes(int64(len(data)))
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		_ = md5x8Match(data, &off, &ln, ref)
+	}
+}
+
+func BenchmarkScalar8(b *testing.B) {
+	data, off, ln := benchLanes()
+	b.SetBytes(int64(len(data)))
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		for lane := 0; lane < 8; lane++ {
+			_ = md5.Sum(data[off[lane] : off[lane]+ln[lane]])
+		}
+	}
+}
+
+func BenchmarkHashShort(b *testing.B) {
+	const n = 1 << 16
+	lines := make([]string, n)
+	var data []byte
+	offs := make([]int, n)
+	lens := make([]int, n)
+	for i := 0; i < n; i++ {
+		s := "pw" + strings.Repeat("a", i%40)
+		offs[i] = len(data)
+		lens[i] = len(s)
+		data = append(data, s...)
+		lines[i] = s
+	}
+	ref := md5.Sum([]byte("missing-target"))
+	b.SetBytes(int64(len(data)))
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		_, _ = searchBytes(data, offs, lens, ref, 1, nil)
+	}
+}
+
+func TestSearchMapped(t *testing.T) {
+	data := []byte("no\nhit\nlater\n")
+	ref := md5.Sum([]byte("hit"))
+	ranges := splitRanges(data, 2)
+	match, ok := searchMapped(data, ranges, false, ref, nil)
+	if !ok || match != "hit" {
+		t.Fatalf("match=%q ok=%v ranges=%v", match, ok, ranges)
+	}
+}
+
+func TestIndexLines(t *testing.T) {
+	data := []byte("a\r\n\nb\n")
+	offs, lens := indexLines(data, true)
+	if len(offs) != 2 || string(lineAt(data, offs[0], lens[0])) != "a" || string(lineAt(data, offs[1], lens[1])) != "b" {
+		t.Fatalf("offs=%v lens=%v", offs, lens)
+	}
+}
+
 func TestKernelMajor(t *testing.T) {
 	n, err := kernelMajor("6.8.1-foo")
 	if err != nil || n != 6 {

@@ -2,7 +2,7 @@
 
 x86-64 CLI that hashes strings with MD5 and stops at the first full match against a reference hash.
 
-CPU is always available: multicore `crypto/md5`. If an OpenCL GPU can be loaded at runtime, batches go there instead. A missing loader, driver, or GPU falls back to the CPU unless a GPU was requested.
+CPU is always available. Strings of 0-50 bytes are hashed eight at a time with AVX2, or sixteen at a time when the CPU has AVX-512. Longer strings use scalar `crypto/md5`. If an OpenCL GPU can be loaded at runtime, batches go there instead. A discrete GPU is preferred over an integrated one, and it is fed with large overlapped batches. A missing loader, driver, or GPU falls back to the CPU unless a GPU was requested.
 
 ## Requirements
 
@@ -18,7 +18,7 @@ The binary does not link OpenCL. It starts on a machine with no GPU driver.
 make build
 ```
 
-That sets `GOAMD64=v3` and `CGO_ENABLED=0`. A Windows binary can be cross-compiled with `make windows`.
+That sets `GOAMD64=v3`, `GOEXPERIMENT=simd`, and `CGO_ENABLED=0`. The SIMD experiment turns on `simd/archsimd`, which the CPU path uses to hash eight strings per AVX2 instruction stream. Strings longer than 50 bytes stay on scalar `crypto/md5`. A Windows binary can be cross-compiled with `make windows`.
 
 ## Usage
 
@@ -28,7 +28,7 @@ go_md5 [flags] <index-file> [string...]
 
 `index-file` is one full MD5: 32 hex digits, or exactly 16 raw bytes. An 8-digit prefix is rejected.
 
-Input strings come from remaining arguments, `-f file` (one per line, trailing CR stripped), or stdin when neither is given. `-f` prints a single stderr progress line once a second:
+Input strings come from remaining arguments, `-f file` (one per line, trailing CR stripped), or stdin when neither is given. `-f` maps the file and hashes it in place, so the whole file does not have to be copied into the Go heap. It prints a single stderr progress line once a second:
 
 ```text
 1230/5000 - 83 h/sec

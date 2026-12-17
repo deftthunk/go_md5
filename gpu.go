@@ -13,32 +13,37 @@ import (
 //go:embed md5.cl
 var kernelSource string
 
-const (
-	gpuBatchStrings = 65536
-	gpuBatchBytes   = 32 << 20
-)
+type gpuSlot struct {
+	textMem uintptr
+	offMem  uintptr
+	lenMem  uintptr
+	flagMem uintptr
+	kernel  uintptr
+	shortK  uintptr
+	flags   []byte
+	offU32  []uint32
+	lenU32  []uint32
+}
 
 type gpuDevice struct {
-	api      *clAPI
-	device   uintptr
-	ctx      uintptr
-	queue    uintptr
-	program  uintptr
-	kernel   uintptr
-	textMem  uintptr
-	offMem   uintptr
-	lenMem   uintptr
-	flagMem  uintptr
-	local    uint64
-	maxStrs  int
-	maxBytes int
-	name     string
-	flags    []byte
-	zeros    []byte
-	t0       uint32
-	t1       uint32
-	t2       uint32
-	t3       uint32
+	api         *clAPI
+	device      uintptr
+	info        clDeviceInfo
+	ctx         uintptr
+	queue       uintptr
+	copyQ       uintptr
+	program     uintptr
+	kernel      uintptr
+	shortKernel uintptr
+	slots       []gpuSlot
+	local       uint64
+	maxStrs     int
+	maxBytes    int
+	name        string
+	t0          uint32
+	t1          uint32
+	t2          uint32
+	t3          uint32
 }
 
 func listGPUs(libOverride string) ([]clDeviceInfo, error) {
@@ -86,8 +91,12 @@ func (g *gpuDevice) init(info clDeviceInfo) error {
 	if err := g.makeQueue(); err != nil {
 		return err
 	}
-	if err := g.build(); err != nil {
-		return err
+	g.info = info
+	if !g.tryLoadBinary() {
+		if err := g.build(); err != nil {
+			return err
+		}
+		g.saveBinary()
 	}
 	var kcode int32
 	g.kernel = g.api.createKernel(g.program, "md5_scan", &kcode)
@@ -97,31 +106,31 @@ func (g *gpuDevice) init(info clDeviceInfo) error {
 		}
 		return clStatus("clCreateKernel", kcode)
 	}
-	local, err := g.pickLocal()
+	g.info = info
+	g.name = info.name
+	if err := g.makeCopyQueue(); err != nil {
+		g.copyQ = g.queue
+	}
+	kcode = 0
+	g.shortKernel = g.api.createKernel(g.program, "md5_scan1", &kcode)
+	if g.shortKernel == 0 || kcode != clSuccess {
+		g.shortKernel = 0
+	}
+	local, err := g.pickLocal(!info.unified)
 	if err != nil {
 		return err
 	}
 	g.local = local
-
-	maxBytes := gpuBatchBytes
-	if info.maxAlloc/4 < uint64(maxBytes) {
-		maxBytes = int(info.maxAlloc / 4)
-	}
-	if maxBytes < 64 {
+	maxBytes, maxStrs, slots := gpuBatchPlan(info.unified, info.globalMem, info.maxAlloc)
+	if maxBytes < 64 || maxStrs < 1 {
 		return fmt.Errorf("OpenCL max allocation %d is too small", info.maxAlloc)
-	}
-	maxStrs := gpuBatchStrings
-	// Flag buffer plus two uint32 arrays must fit comfortably.
-	for maxStrs > 1 && uint64(maxStrs)*9 > uint64(maxBytes) {
-		maxStrs /= 2
 	}
 	g.maxBytes = maxBytes
 	g.maxStrs = maxStrs
-
-	if err := g.allocBuffers(); err != nil {
+	if err := g.allocSlots(slots); err != nil {
 		return err
 	}
-	return g.setStaticArgs()
+	return nil
 }
 
 func (g *gpuDevice) makeQueue() error {
@@ -188,7 +197,26 @@ func (g *gpuDevice) buildLog() string {
 	return cString(buf)
 }
 
-func (g *gpuDevice) pickLocal() (uint64, error) {
+func (g *gpuDevice) makeCopyQueue() error {
+	var errcode int32
+	if g.api.createQueue != nil {
+		g.copyQ = g.api.createQueue(g.ctx, g.device, 0, &errcode)
+		if g.copyQ != 0 && errcode == clSuccess {
+			return nil
+		}
+	}
+	if g.api.hasQueueWithProps {
+		errcode = 0
+		g.copyQ = g.api.createQueueWithProps(g.ctx, g.device, nil, &errcode)
+		if g.copyQ != 0 && errcode == clSuccess {
+			return nil
+		}
+	}
+	g.copyQ = g.queue
+	return nil
+}
+
+func (g *gpuDevice) pickLocal(discrete bool) (uint64, error) {
 	maxWG, err := g.kernelScalar(clKernelWorkGroupSize)
 	if err != nil {
 		return 0, err
@@ -197,25 +225,7 @@ func (g *gpuDevice) pickLocal() (uint64, error) {
 	if err != nil || mult == 0 {
 		mult = 1
 	}
-	if maxWG == 0 {
-		maxWG = 1
-	}
-	local := uint64(64)
-	if local > maxWG {
-		local = maxWG
-	}
-	local = local / mult * mult
-	if local == 0 {
-		if mult <= maxWG {
-			local = mult
-		} else {
-			local = maxWG
-		}
-	}
-	if local == 0 {
-		local = 1
-	}
-	return local, nil
+	return pickLocalSize(maxWG, mult, discrete), nil
 }
 
 func (g *gpuDevice) kernelScalar(param uint32) (uint64, error) {
@@ -239,27 +249,52 @@ func (g *gpuDevice) kernelScalar(param uint32) (uint64, error) {
 	}
 }
 
-func (g *gpuDevice) allocBuffers() error {
-	var err error
-	g.textMem, err = g.buffer(clMemReadOnly, uintptr(g.maxBytes))
-	if err != nil {
-		return err
-	}
-	g.offMem, err = g.buffer(clMemReadOnly, uintptr(g.maxStrs*4))
-	if err != nil {
-		return err
-	}
-	g.lenMem, err = g.buffer(clMemReadOnly, uintptr(g.maxStrs*4))
-	if err != nil {
-		return err
+func (g *gpuDevice) allocSlots(n int) error {
+	if n < 1 {
+		n = 1
 	}
 	flagBytes := roundUp(uint64(g.maxStrs), g.local)
-	g.flagMem, err = g.buffer(clMemWriteOnly, uintptr(flagBytes))
-	if err != nil {
-		return err
+	g.slots = make([]gpuSlot, n)
+	for i := range g.slots {
+		var err error
+		g.slots[i].textMem, err = g.buffer(clMemReadOnly, uintptr(g.maxBytes))
+		if err != nil {
+			return err
+		}
+		g.slots[i].offMem, err = g.buffer(clMemReadOnly, uintptr(g.maxStrs*4))
+		if err != nil {
+			return err
+		}
+		g.slots[i].lenMem, err = g.buffer(clMemReadOnly, uintptr(g.maxStrs*4))
+		if err != nil {
+			return err
+		}
+		g.slots[i].flagMem, err = g.buffer(clMemWriteOnly, uintptr(flagBytes))
+		if err != nil {
+			return err
+		}
+		g.slots[i].flags = make([]byte, flagBytes)
+		g.slots[i].offU32 = make([]uint32, g.maxStrs)
+		g.slots[i].lenU32 = make([]uint32, g.maxStrs)
+		var kcode int32
+		g.slots[i].kernel = g.api.createKernel(g.program, "md5_scan", &kcode)
+		if g.slots[i].kernel == 0 || kcode != clSuccess {
+			return clStatus("clCreateKernel", kcode)
+		}
+		kcode = 0
+		g.slots[i].shortK = g.api.createKernel(g.program, "md5_scan1", &kcode)
+		if g.slots[i].shortK == 0 || kcode != clSuccess {
+			g.slots[i].shortK = 0
+		}
+		if err = g.bindSlot(g.slots[i].kernel, i); err != nil {
+			return err
+		}
+		if g.slots[i].shortK != 0 {
+			if err = g.bindSlot(g.slots[i].shortK, i); err != nil {
+				return err
+			}
+		}
 	}
-	g.flags = make([]byte, flagBytes)
-	g.zeros = make([]byte, flagBytes)
 	return nil
 }
 
@@ -275,33 +310,31 @@ func (g *gpuDevice) buffer(flags uint64, size uintptr) (uintptr, error) {
 	return mem, nil
 }
 
-func (g *gpuDevice) setStaticArgs() error {
-	if err := g.setMem(0, g.textMem); err != nil {
-		return err
-	}
-	if err := g.setMem(1, g.offMem); err != nil {
-		return err
-	}
-	if err := g.setMem(2, g.lenMem); err != nil {
-		return err
-	}
-	if err := g.setMem(8, g.flagMem); err != nil {
-		return err
-	}
-	return nil
-}
-
-func (g *gpuDevice) setMem(index uint32, mem uintptr) error {
+func (g *gpuDevice) setMem(kernel uintptr, index uint32, mem uintptr) error {
 	sz := unsafe.Sizeof(mem)
-	st := g.api.setKernelArg(g.kernel, index, sz, unsafe.Pointer(&mem))
+	st := g.api.setKernelArg(kernel, index, sz, unsafe.Pointer(&mem))
 	runtime.KeepAlive(&mem)
 	return clStatus("clSetKernelArg", st)
 }
 
-func (g *gpuDevice) setUint(index uint32, v uint32) error {
-	st := g.api.setKernelArg(g.kernel, index, 4, unsafe.Pointer(&v))
+func (g *gpuDevice) setUint(kernel uintptr, index uint32, v uint32) error {
+	st := g.api.setKernelArg(kernel, index, 4, unsafe.Pointer(&v))
 	runtime.KeepAlive(&v)
 	return clStatus("clSetKernelArg", st)
+}
+
+func (g *gpuDevice) bindSlot(kernel uintptr, slot int) error {
+	s := &g.slots[slot]
+	if err := g.setMem(kernel, 0, s.textMem); err != nil {
+		return err
+	}
+	if err := g.setMem(kernel, 1, s.offMem); err != nil {
+		return err
+	}
+	if err := g.setMem(kernel, 2, s.lenMem); err != nil {
+		return err
+	}
+	return g.setMem(kernel, 8, s.flagMem)
 }
 
 func (g *gpuDevice) setTarget(ref [16]byte) error {
@@ -309,135 +342,286 @@ func (g *gpuDevice) setTarget(ref [16]byte) error {
 	g.t1 = binary.LittleEndian.Uint32(ref[4:8])
 	g.t2 = binary.LittleEndian.Uint32(ref[8:12])
 	g.t3 = binary.LittleEndian.Uint32(ref[12:16])
-	if err := g.setUint(4, g.t0); err != nil {
-		return err
+	for i := range g.slots {
+		for _, kernel := range []uintptr{g.slots[i].kernel, g.slots[i].shortK} {
+			if kernel == 0 {
+				continue
+			}
+			if err := g.setUint(kernel, 4, g.t0); err != nil {
+				return err
+			}
+			if err := g.setUint(kernel, 5, g.t1); err != nil {
+				return err
+			}
+			if err := g.setUint(kernel, 6, g.t2); err != nil {
+				return err
+			}
+			if err := g.setUint(kernel, 7, g.t3); err != nil {
+				return err
+			}
+		}
 	}
-	if err := g.setUint(5, g.t1); err != nil {
-		return err
-	}
-	if err := g.setUint(6, g.t2); err != nil {
-		return err
-	}
-	return g.setUint(7, g.t3)
+	return nil
 }
 
 func (g *gpuDevice) search(next func() (batch, error), ref [16]byte, prog *progress) (string, bool, error) {
 	if err := g.setTarget(ref); err != nil {
 		return "", false, err
 	}
+	type inflight struct {
+		b    batch
+		read uintptr
+		slot int
+		live bool
+	}
+	launch := func(slot int, b batch) (inflight, error) {
+		ev, err := g.enqueueSlot(slot, b)
+		if err != nil {
+			return inflight{}, err
+		}
+		return inflight{b: b, read: ev, slot: slot, live: true}, nil
+	}
+	b, err := next()
+	if err != nil {
+		return "", false, err
+	}
+	if len(b.lengths) == 0 {
+		return "", false, nil
+	}
+	cur, err := launch(0, b)
+	if err != nil {
+		return "", false, err
+	}
+	slot := 1 % len(g.slots)
 	for {
-		b, err := next()
+		b, err = next()
 		if err != nil {
+			g.finishSlot(cur.slot, cur.b, cur.read, ref, nil)
 			return "", false, err
 		}
-		if len(b.strs) == 0 {
-			return "", false, nil
+		var nxt inflight
+		if len(b.lengths) > 0 {
+			// Queue the next copy while cur is still running.
+			nxt, err = launch(slot, b)
+			if err != nil {
+				g.finishSlot(cur.slot, cur.b, cur.read, ref, nil)
+				return "", false, err
+			}
+			slot++
+			if slot >= len(g.slots) {
+				slot = 0
+			}
 		}
-		match, ok, err := g.hashBatch(b, ref, prog)
-		if err != nil {
-			return "", false, err
+		match, ok, ferr := g.finishSlot(cur.slot, cur.b, cur.read, ref, prog)
+		if ferr != nil {
+			if nxt.live {
+				g.finishSlot(nxt.slot, nxt.b, nxt.read, ref, nil)
+			}
+			return "", false, ferr
 		}
 		if ok {
+			if nxt.live {
+				g.finishSlot(nxt.slot, nxt.b, nxt.read, ref, nil)
+			}
 			return match, true, nil
 		}
+		if !nxt.live {
+			return "", false, nil
+		}
+		cur = nxt
 	}
 }
 
-func (g *gpuDevice) hashBatch(b batch, ref [16]byte, prog *progress) (string, bool, error) {
-	n := len(b.strs)
-	if n == 0 {
-		return "", false, nil
+func (g *gpuDevice) releaseInflight(ev uintptr) {
+	if ev != 0 && g.api.releaseEvent != nil {
+		g.api.releaseEvent(ev)
 	}
-	if n > g.maxStrs {
-		return "", false, fmt.Errorf("batch of %d strings exceeds GPU limit %d", n, g.maxStrs)
+}
+
+func (g *gpuDevice) enqueueSlot(slot int, b batch) (uintptr, error) {
+	s := &g.slots[slot]
+	n := len(b.lengths)
+	if n > len(s.offU32) || len(b.text) > g.maxBytes {
+		return 0, fmt.Errorf("batch exceeds GPU slot capacity")
 	}
-	if len(b.text) > g.maxBytes {
-		return "", false, fmt.Errorf("batch of %d bytes exceeds GPU limit %d", len(b.text), g.maxBytes)
+	kernel := s.kernel
+	if s.shortK != 0 && batchIsShort(b) {
+		kernel = s.shortK
 	}
-	if err := g.write(g.offMem, uint32Bytes(b.offsets)); err != nil {
-		return "", false, err
+	if err := g.setUint(kernel, 3, uint32(n)); err != nil {
+		return 0, err
 	}
-	if err := g.write(g.lenMem, uint32Bytes(b.lengths)); err != nil {
-		return "", false, err
-	}
+	var waits [3]uintptr
+	nwait := 0
 	if len(b.text) > 0 {
-		if err := g.write(g.textMem, b.text); err != nil {
-			return "", false, err
+		ev, err := g.writeAsync(g.copyQ, s.textMem, b.text)
+		if err != nil {
+			return 0, err
+		}
+		waits[nwait] = ev
+		nwait++
+	}
+	offBytes := fillU32(s.offU32, b.offsets)
+	lenBytes := fillU32(s.lenU32, b.lengths)
+	ev, err := g.writeAsync(g.copyQ, s.offMem, offBytes)
+	if err != nil {
+		return 0, err
+	}
+	waits[nwait] = ev
+	nwait++
+	ev, err = g.writeAsync(g.copyQ, s.lenMem, lenBytes)
+	if err != nil {
+		return 0, err
+	}
+	waits[nwait] = ev
+	nwait++
+	kEv, err := g.launchWait(g.queue, kernel, uint64(n), waits[:nwait])
+	for _, w := range waits[:nwait] {
+		g.releaseInflight(w)
+	}
+	if err != nil {
+		return 0, err
+	}
+	readEv, err := g.readAsync(g.copyQ, s.flagMem, s.flags[:n], kEv)
+	g.releaseInflight(kEv)
+	if err != nil {
+		return 0, err
+	}
+	runtime.KeepAlive(offBytes)
+	runtime.KeepAlive(lenBytes)
+	runtime.KeepAlive(b.text)
+	return readEv, nil
+}
+
+func (g *gpuDevice) finishSlot(slot int, b batch, readEv uintptr, ref [16]byte, prog *progress) (string, bool, error) {
+	if readEv != 0 {
+		st := g.api.waitForEvents(1, &readEv)
+		g.releaseInflight(readEv)
+		if st != clSuccess {
+			return "", false, clStatus("clWaitForEvents", st)
 		}
 	}
-	if err := g.write(g.flagMem, g.zeros[:n]); err != nil {
-		return "", false, err
-	}
-	if err := g.setUint(3, uint32(n)); err != nil {
-		return "", false, err
-	}
-	global := roundUp(uint64(n), g.local)
-	if err := g.launch(global); err != nil {
-		return "", false, err
-	}
-	if err := g.read(g.flagMem, g.flags[:n]); err != nil {
-		return "", false, err
-	}
+	n := len(b.lengths)
+	flags := g.slots[slot].flags[:n]
 	if prog != nil {
 		prog.add(uint64(n))
 	}
-	for i, flag := range g.flags[:n] {
+	for i, flag := range flags {
 		if flag == 0 {
 			continue
 		}
-		if confirm(b.strs[i], ref) {
-			return b.strs[i], true, nil
+		line := b.line(i)
+		if confirmBytes(line, ref) {
+			return string(line), true, nil
 		}
 	}
 	return "", false, nil
 }
 
-func (g *gpuDevice) launch(global uint64) error {
-	gw := global
+func batchIsShort(b batch) bool {
+	for _, n := range b.lengths {
+		if n > md5x8MaxLen {
+			return false
+		}
+	}
+	return true
+}
+
+func (g *gpuDevice) writeAsync(queue, mem uintptr, data []byte) (uintptr, error) {
+	if len(data) == 0 {
+		return 0, nil
+	}
+	var ev uintptr
+	st := g.api.enqueueWriteBuffer(queue, mem, 0, 0, uintptr(len(data)), unsafe.Pointer(&data[0]), 0, nil, unsafe.Pointer(&ev))
+	runtime.KeepAlive(data)
+	if st != clSuccess {
+		return 0, clStatus("clEnqueueWriteBuffer", st)
+	}
+	return ev, nil
+}
+
+func (g *gpuDevice) readAsync(queue, mem uintptr, data []byte, wait uintptr) (uintptr, error) {
+	if len(data) == 0 {
+		return 0, nil
+	}
+	var ev uintptr
+	nwait := uint32(0)
+	var waitPtr unsafe.Pointer
+	if wait != 0 {
+		nwait = 1
+		waitPtr = unsafe.Pointer(&wait)
+	}
+	st := g.api.enqueueReadBuffer(queue, mem, 0, 0, uintptr(len(data)), unsafe.Pointer(&data[0]), nwait, waitPtr, unsafe.Pointer(&ev))
+	runtime.KeepAlive(data)
+	runtime.KeepAlive(wait)
+	if st != clSuccess {
+		return 0, clStatus("clEnqueueReadBuffer", st)
+	}
+	return ev, nil
+}
+
+func (g *gpuDevice) launchWait(queue, kernel uintptr, n uint64, waits []uintptr) (uintptr, error) {
+	gw := roundUp(n, g.local)
 	lw := g.local
-	st := g.api.enqueueNDRange(g.queue, g.kernel, 1, nil, unsafe.Pointer(&gw), unsafe.Pointer(&lw), 0, nil, nil)
+	var ev uintptr
+	nwait := uint32(len(waits))
+	var waitPtr unsafe.Pointer
+	if nwait > 0 {
+		waitPtr = unsafe.Pointer(&waits[0])
+	}
+	st := g.api.enqueueNDRange(queue, kernel, 1, nil, unsafe.Pointer(&gw), unsafe.Pointer(&lw), nwait, waitPtr, unsafe.Pointer(&ev))
 	runtime.KeepAlive(&gw)
 	runtime.KeepAlive(&lw)
+	runtime.KeepAlive(waits)
 	if st == clInvalidWorkGroup {
-		st = g.api.enqueueNDRange(g.queue, g.kernel, 1, nil, unsafe.Pointer(&gw), nil, 0, nil, nil)
+		st = g.api.enqueueNDRange(queue, kernel, 1, nil, unsafe.Pointer(&gw), nil, nwait, waitPtr, unsafe.Pointer(&ev))
 		runtime.KeepAlive(&gw)
+		runtime.KeepAlive(waits)
 	}
-	return clStatus("clEnqueueNDRangeKernel", st)
+	if st != clSuccess {
+		return 0, clStatus("clEnqueueNDRangeKernel", st)
+	}
+	return ev, nil
 }
 
-func (g *gpuDevice) write(mem uintptr, data []byte) error {
-	if len(data) == 0 {
+func fillU32(dst []uint32, src []int) []byte {
+	for i, n := range src {
+		dst[i] = uint32(n)
+	}
+	if len(src) == 0 {
 		return nil
 	}
-	st := g.api.enqueueWriteBuffer(g.queue, mem, clTrue, 0, uintptr(len(data)), unsafe.Pointer(&data[0]), 0, nil, nil)
-	runtime.KeepAlive(data)
-	return clStatus("clEnqueueWriteBuffer", st)
-}
-
-func (g *gpuDevice) read(mem uintptr, data []byte) error {
-	if len(data) == 0 {
-		return nil
-	}
-	st := g.api.enqueueReadBuffer(g.queue, mem, clTrue, 0, uintptr(len(data)), unsafe.Pointer(&data[0]), 0, nil, nil)
-	runtime.KeepAlive(data)
-	return clStatus("clEnqueueReadBuffer", st)
+	return unsafe.Slice((*byte)(unsafe.Pointer(&dst[0])), len(src)*4)
 }
 
 func (g *gpuDevice) Close() {
 	if g == nil || g.api == nil {
 		return
 	}
-	if g.flagMem != 0 {
-		g.api.releaseMem(g.flagMem)
+	for i := range g.slots {
+		if g.slots[i].flagMem != 0 {
+			g.api.releaseMem(g.slots[i].flagMem)
+		}
+		if g.slots[i].lenMem != 0 {
+			g.api.releaseMem(g.slots[i].lenMem)
+		}
+		if g.slots[i].offMem != 0 {
+			g.api.releaseMem(g.slots[i].offMem)
+		}
+		if g.slots[i].textMem != 0 {
+			g.api.releaseMem(g.slots[i].textMem)
+		}
 	}
-	if g.lenMem != 0 {
-		g.api.releaseMem(g.lenMem)
+	for i := range g.slots {
+		if g.slots[i].shortK != 0 {
+			g.api.releaseKernel(g.slots[i].shortK)
+		}
+		if g.slots[i].kernel != 0 {
+			g.api.releaseKernel(g.slots[i].kernel)
+		}
 	}
-	if g.offMem != 0 {
-		g.api.releaseMem(g.offMem)
-	}
-	if g.textMem != 0 {
-		g.api.releaseMem(g.textMem)
+	if g.shortKernel != 0 {
+		g.api.releaseKernel(g.shortKernel)
 	}
 	if g.kernel != 0 {
 		g.api.releaseKernel(g.kernel)
@@ -445,19 +629,15 @@ func (g *gpuDevice) Close() {
 	if g.program != 0 {
 		g.api.releaseProgram(g.program)
 	}
+	if g.copyQ != 0 && g.copyQ != g.queue {
+		g.api.releaseQueue(g.copyQ)
+	}
 	if g.queue != 0 {
 		g.api.releaseQueue(g.queue)
 	}
 	if g.ctx != 0 {
 		g.api.releaseContext(g.ctx)
 	}
-}
-
-func uint32Bytes(v []uint32) []byte {
-	if len(v) == 0 {
-		return nil
-	}
-	return unsafe.Slice((*byte)(unsafe.Pointer(&v[0])), len(v)*4)
 }
 
 func roundUp(n, multiple uint64) uint64 {

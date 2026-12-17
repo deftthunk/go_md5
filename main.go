@@ -90,7 +90,8 @@ func run(args []string, stdout, stderr io.Writer) int {
 
 	var (
 		src      *lineReader
-		closer   io.Closer
+		fileData []byte
+		ranges   [][2]int
 		total    uint64
 		fileMode bool
 	)
@@ -101,28 +102,21 @@ func run(args []string, stdout, stderr io.Writer) int {
 			fmt.Fprintf(stderr, "%s: %v\n", progName, err)
 			return exitErr
 		}
-		n, err := countLines(f, *skipEmpty)
+		defer f.Close()
+		data, release, err := mapFile(f)
 		if err != nil {
-			f.Close()
 			fmt.Fprintf(stderr, "%s: %v\n", progName, err)
 			return exitErr
 		}
-		if _, err := f.Seek(0, io.SeekStart); err != nil {
-			f.Close()
-			fmt.Fprintf(stderr, "%s: %v\n", progName, err)
-			return exitErr
-		}
-		src = newLineReader(f, *skipEmpty)
-		closer = f
-		total = n
+		defer release()
+		fileData = data
+		ranges = splitRanges(data, workerCount)
+		total = countMapped(data, ranges, *skipEmpty)
 		fileMode = true
 	case len(positionals) > 0:
 		src = newSliceReader(positionals)
 	default:
 		src = newLineReader(os.Stdin, *skipEmpty)
-	}
-	if closer != nil {
-		defer closer.Close()
 	}
 
 	gpu, gpuErr := selectGPU(choice, *openclLib)
@@ -145,19 +139,29 @@ func run(args []string, stdout, stderr io.Writer) int {
 	if gpu != nil {
 		maxStrs, maxBytes = gpu.maxStrs, gpu.maxBytes
 	}
-	next := func() (batch, error) {
-		return readBatch(src, maxStrs, maxBytes)
-	}
-
 	var (
 		match string
 		found bool
 		sErr  error
 	)
-	if gpu != nil {
+	switch {
+	case gpu == nil && fileMode:
+		match, found = searchMapped(fileData, ranges, *skipEmpty, ref, prog)
+	case gpu != nil && fileMode:
+		cur := &mapCursor{data: fileData, skip: *skipEmpty}
+		next := func() (batch, error) {
+			return cur.nextBatch(maxStrs, maxBytes)
+		}
 		match, found, sErr = gpu.search(next, ref, prog)
-	} else {
-		match, found, sErr = searchCPU(next, ref, workerCount, prog)
+	default:
+		next := func() (batch, error) {
+			return readBatch(src, maxStrs, maxBytes)
+		}
+		if gpu != nil {
+			match, found, sErr = gpu.search(next, ref, prog)
+		} else {
+			match, found, sErr = searchCPU(next, ref, workerCount, prog)
+		}
 	}
 	if prog != nil {
 		prog.stopAndWait()
@@ -224,7 +228,11 @@ func listDevices(lib string, stdout, stderr io.Writer) int {
 		return exitMatch
 	}
 	for i, d := range devs {
-		fmt.Fprintf(stdout, "%d\t%s\t%s\n", i, d.name, d.vendor)
+		kind := "discrete"
+		if d.unified {
+			kind = "unified"
+		}
+		fmt.Fprintf(stdout, "%d\t%s\t%s\t%s\t%dCU\t%.1fGiB\n", i, d.name, d.vendor, kind, d.computeUnits, float64(d.globalMem)/(1<<30))
 	}
 	return exitMatch
 }

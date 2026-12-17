@@ -172,3 +172,51 @@ __kernel void md5_scan(
     md5_string(text + offsets[i], lengths[i], &a, &b, &c, &d);
     flags[i] = (a == t0 && b == t1 && c == t2 && d == t3) ? 1 : 0;
 }
+
+// One-block kernel for strings of 0-50 bytes. The host must not launch
+// this for longer strings; a longer length writes a miss rather than a
+// wrong digest.
+__kernel void md5_scan1(
+    __global const uchar *text,
+    __global const uint *offsets,
+    __global const uint *lengths,
+    uint n,
+    uint t0,
+    uint t1,
+    uint t2,
+    uint t3,
+    __global uchar *flags)
+{
+    uint i = get_global_id(0);
+    if (i >= n) {
+        return;
+    }
+    uint len = lengths[i];
+    if (len > 50u) {
+        flags[i] = 0;
+        return;
+    }
+    __global const uchar *p = text + offsets[i];
+    uchar buf[64];
+    for (int k = 0; k < 64; k++) {
+        buf[k] = 0;
+    }
+    for (uint k = 0; k < len; k++) {
+        buf[k] = p[k];
+    }
+    buf[len] = 0x80;
+    ulong bits = (ulong)len * 8ul;
+    for (int k = 0; k < 8; k++) {
+        buf[56 + k] = (uchar)((bits >> (8 * k)) & 0xffu);
+    }
+    uint w[16];
+    for (int k = 0; k < 16; k++) {
+        w[k] = load_le_private(buf + (uint)k * 4u);
+    }
+    uint a = 0x67452301u;
+    uint b = 0xefcdab89u;
+    uint c = 0x98badcfeu;
+    uint d = 0x10325476u;
+    md5_block(&a, &b, &c, &d, w);
+    flags[i] = (a == t0 && b == t1 && c == t2 && d == t3) ? 1 : 0;
+}

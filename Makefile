@@ -1,6 +1,7 @@
 .PHONY: build test windows
 
 export GOAMD64 := v3
+export GOEXPERIMENT := simd
 export CGO_ENABLED := 0
 
 build:

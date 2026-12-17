@@ -14,15 +14,13 @@ const maxLineBytes = 16 << 20
 type batch struct {
 	strs    []string
 	text    []byte
-	offsets []uint32
-	lengths []uint32
+	offsets []int
+	lengths []int
 }
 
-func (b batch) add(s string) {
-	b.strs = append(b.strs, s)
-	b.offsets = append(b.offsets, uint32(len(b.text)))
-	b.lengths = append(b.lengths, uint32(len(s)))
-	b.text = append(b.text, s...)
+func (b batch) line(i int) []byte {
+	off := b.offsets[i]
+	return b.text[off : off+b.lengths[i]]
 }
 
 type lineReader struct {
@@ -101,8 +99,8 @@ func readBatch(r *lineReader, maxStrs, maxBytes int) (batch, error) {
 			break
 		}
 		b.strs = append(b.strs, s)
-		b.offsets = append(b.offsets, uint32(len(b.text)))
-		b.lengths = append(b.lengths, uint32(len(s)))
+		b.offsets = append(b.offsets, len(b.text))
+		b.lengths = append(b.lengths, len(s))
 		b.text = append(b.text, s...)
 	}
 	return b, nil

@@ -5,6 +5,7 @@ package main
 import (
 	"encoding/binary"
 	"fmt"
+	"sort"
 	"strings"
 	"unsafe"
 
@@ -28,7 +29,14 @@ const (
 	clDeviceEndianLittle  uint32 = 0x1041
 	clDeviceName          uint32 = 0x102B
 	clDeviceVendor        uint32 = 0x102C
+	clDeviceVersion       uint32 = 0x102F
+	clDriverVersion       uint32 = 0x102D
+	clDeviceMaxCompute    uint32 = 0x1002
+	clDeviceGlobalMem     uint32 = 0x101F
+	clDeviceUnifiedMem    uint32 = 0x1037
 	clProgramBuildLog     uint32 = 0x1183
+	clProgramBinarySizes  uint32 = 0x1165
+	clProgramBinaries     uint32 = 0x1166
 	clKernelWorkGroupSize uint32 = 0x11B0
 	clKernelPreferredMult uint32 = 0x11B3
 	clPlatformNotFoundKHR int32  = -1001
@@ -47,12 +55,16 @@ type clAPI struct {
 	createProgramWithSource func(ctx uintptr, count uint32, strings **byte, lengths *uintptr, errcode *int32) uintptr
 	buildProgram            func(program uintptr, numDevices uint32, devices *uintptr, options string, notify unsafe.Pointer, user unsafe.Pointer) int32
 	getProgramBuildInfo     func(program uintptr, device uintptr, param uint32, size uintptr, value unsafe.Pointer, ret *uintptr) int32
+	getProgramInfo          func(program uintptr, param uint32, size uintptr, value unsafe.Pointer, ret *uintptr) int32
+	createProgramWithBinary func(ctx uintptr, numDevices uint32, devices *uintptr, lengths *uintptr, binaries *unsafe.Pointer, binaryStatus *int32, errcode *int32) uintptr
 	createKernel            func(program uintptr, name string, errcode *int32) uintptr
 	createBuffer            func(ctx uintptr, flags uint64, size uintptr, host unsafe.Pointer, errcode *int32) uintptr
 	enqueueWriteBuffer      func(queue uintptr, buffer uintptr, blocking uint32, offset uintptr, size uintptr, ptr unsafe.Pointer, nwait uint32, wait unsafe.Pointer, event unsafe.Pointer) int32
 	enqueueReadBuffer       func(queue uintptr, buffer uintptr, blocking uint32, offset uintptr, size uintptr, ptr unsafe.Pointer, nwait uint32, wait unsafe.Pointer, event unsafe.Pointer) int32
 	setKernelArg            func(kernel uintptr, index uint32, size uintptr, value unsafe.Pointer) int32
 	enqueueNDRange          func(queue uintptr, kernel uintptr, workDim uint32, offset unsafe.Pointer, global unsafe.Pointer, local unsafe.Pointer, nwait uint32, wait unsafe.Pointer, event unsafe.Pointer) int32
+	waitForEvents           func(n uint32, events *uintptr) int32
+	releaseEvent            func(event uintptr) int32
 	getKernelWorkGroupInfo  func(kernel uintptr, device uintptr, param uint32, size uintptr, value unsafe.Pointer, ret *uintptr) int32
 	releaseMem              func(mem uintptr) int32
 	releaseKernel           func(kernel uintptr) int32
@@ -61,14 +73,20 @@ type clAPI struct {
 	releaseContext          func(ctx uintptr) int32
 
 	hasQueueWithProps bool
+	hasBinary         bool
 }
 
 type clDeviceInfo struct {
 	id           uintptr
 	name         string
 	vendor       string
+	version      string
+	driver       string
 	maxWorkGroup uintptr
 	maxAlloc     uint64
+	globalMem    uint64
+	computeUnits int
+	unified      bool
 }
 
 func loadOpenCL(override string) (*clAPI, error) {
@@ -112,6 +130,8 @@ func bindAPI(handle uintptr) (*clAPI, error) {
 		{"clEnqueueReadBuffer", &api.enqueueReadBuffer},
 		{"clSetKernelArg", &api.setKernelArg},
 		{"clEnqueueNDRangeKernel", &api.enqueueNDRange},
+		{"clWaitForEvents", &api.waitForEvents},
+		{"clReleaseEvent", &api.releaseEvent},
 		{"clGetKernelWorkGroupInfo", &api.getKernelWorkGroupInfo},
 		{"clReleaseMemObject", &api.releaseMem},
 		{"clReleaseKernel", &api.releaseKernel},
@@ -133,6 +153,10 @@ func bindAPI(handle uintptr) (*clAPI, error) {
 	api.hasQueueWithProps = api.createQueueWithProps != nil
 	if api.createQueue == nil && !api.hasQueueWithProps {
 		return nil, fmt.Errorf("OpenCL has neither clCreateCommandQueue nor clCreateCommandQueueWithProperties")
+	}
+	if bind(handle, "clGetProgramInfo", &api.getProgramInfo) == nil &&
+		bind(handle, "clCreateProgramWithBinary", &api.createProgramWithBinary) == nil {
+		api.hasBinary = true
 	}
 	return api, nil
 }
@@ -250,6 +274,9 @@ func (a *clAPI) gpus() ([]clDeviceInfo, error) {
 			}
 		}
 	}
+	sort.SliceStable(out, func(i, j int) bool {
+		return preferDevice(out[i], out[j])
+	})
 	return out, nil
 }
 
@@ -284,11 +311,35 @@ func (a *clAPI) describeGPU(id uintptr) (clDeviceInfo, bool, error) {
 	if err != nil {
 		return clDeviceInfo{}, false, err
 	}
+	globalMem, err := a.deviceScalar(id, clDeviceGlobalMem)
+	if err != nil {
+		return clDeviceInfo{}, false, err
+	}
+	units, err := a.deviceScalar(id, clDeviceMaxCompute)
+	if err != nil {
+		return clDeviceInfo{}, false, err
+	}
+	unified, err := a.deviceScalar(id, clDeviceUnifiedMem)
+	if err != nil {
+		unified = 1
+	}
+	version, _ := a.deviceString(id, clDeviceVersion)
+	driver, _ := a.deviceString(id, clDriverVersion)
 	return clDeviceInfo{
 		id:           id,
 		name:         name,
 		vendor:       vendor,
+		version:      version,
+		driver:       driver,
 		maxWorkGroup: uintptr(wg),
 		maxAlloc:     alloc,
+		globalMem:    globalMem,
+		computeUnits: int(units),
+		unified:      unified != 0 && !nvidiaDiscrete(vendor, name),
 	}, true, nil
+}
+
+func nvidiaDiscrete(vendor, name string) bool {
+	v := strings.ToLower(vendor + " " + name)
+	return strings.Contains(v, "nvidia")
 }
