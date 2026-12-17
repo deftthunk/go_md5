@@ -19,6 +19,7 @@ const (
 	clBuildProgramFail int32 = -11
 
 	clDeviceTypeGPU       uint64 = 1 << 2
+	clMemReadWrite        uint64 = 1 << 0
 	clMemReadOnly         uint64 = 1 << 2
 	clMemWriteOnly        uint64 = 1 << 1
 	clTrue                uint32 = 1

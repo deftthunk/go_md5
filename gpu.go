@@ -11,7 +11,12 @@ import (
 )
 
 //go:embed md5.cl
-var kernelSource string
+var md5Kernel string
+
+//go:embed rules.cl
+var rulesKernel string
+
+var kernelSource = md5Kernel + "\n" + rulesKernel
 
 type gpuSlot struct {
 	textMem uintptr

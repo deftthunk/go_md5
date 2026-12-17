@@ -35,11 +35,14 @@ func run(args []string, stdout, stderr io.Writer) int {
 	list := fs.Bool("list-devices", false, "list OpenCL GPUs and exit")
 	openclLib := fs.String("opencl-lib", "", "path to libOpenCL.so.1 or OpenCL.dll")
 	skipEmpty := fs.Bool("skip-empty", false, "skip empty lines in file and stdin input")
+	rulesPath := fs.String("r", "", "apply a hashcat rule file to each input string")
+	fs.StringVar(rulesPath, "rules", "", "apply a hashcat rule file to each input string")
 	quiet := fs.Bool("q", false, "do not print the GPU fallback notice")
 	fs.BoolVar(quiet, "quiet", false, "do not print the GPU fallback notice")
 	fs.Usage = func() {
 		fmt.Fprintf(fs.Output(), "Usage: %s [flags] <index-file> [string...]\n\n", progName)
 		fmt.Fprintf(fs.Output(), "Hash each input string with MD5 and compare it to the full hash in index-file.\n")
+		fmt.Fprintf(fs.Output(), "With -r, each string is mutated by every rule before it is hashed. A match prints the mutated string.\n")
 		fmt.Fprintf(fs.Output(), "On a match, print the string to stdout and exit 0. File input prints progress to stderr.\n\n")
 		fs.PrintDefaults()
 	}
@@ -87,6 +90,14 @@ func run(args []string, stdout, stderr io.Writer) int {
 		fmt.Fprintf(stderr, "%s: %v\n", progName, err)
 		return exitErr
 	}
+	var rules []rule
+	if *rulesPath != "" {
+		rules, err = loadRules(*rulesPath)
+		if err != nil {
+			fmt.Fprintf(stderr, "%s: %v\n", progName, err)
+			return exitErr
+		}
+	}
 
 	var (
 		src      *lineReader
@@ -112,6 +123,9 @@ func run(args []string, stdout, stderr io.Writer) int {
 		fileData = data
 		ranges = splitRanges(data, workerCount)
 		total = countMapped(data, ranges, *skipEmpty)
+		if len(rules) > 0 {
+			total *= uint64(len(rules))
+		}
 		fileMode = true
 	case len(positionals) > 0:
 		src = newSliceReader(positionals)
@@ -138,6 +152,9 @@ func run(args []string, stdout, stderr io.Writer) int {
 	maxStrs, maxBytes := cpuBatchStrings, cpuBatchBytes
 	if gpu != nil {
 		maxStrs, maxBytes = gpu.maxStrs, gpu.maxBytes
+		if len(rules) > 0 {
+			maxStrs = rulesBatchStrs(len(rules), gpu.maxStrs, !gpu.info.unified)
+		}
 	}
 	var (
 		match string
@@ -145,6 +162,23 @@ func run(args []string, stdout, stderr io.Writer) int {
 		sErr  error
 	)
 	switch {
+	case len(rules) > 0:
+		var next func() (batch, error)
+		if fileMode {
+			cur := &mapCursor{data: fileData, skip: *skipEmpty}
+			next = func() (batch, error) {
+				return cur.nextBatch(maxStrs, maxBytes)
+			}
+		} else {
+			next = func() (batch, error) {
+				return readBatch(src, maxStrs, maxBytes)
+			}
+		}
+		if gpu != nil {
+			match, found, sErr = gpu.searchRules(next, rules, ref, prog)
+		} else {
+			match, found, sErr = searchRules(next, rules, ref, workerCount, prog)
+		}
 	case gpu == nil && fileMode:
 		match, found = searchMapped(fileData, ranges, *skipEmpty, ref, prog)
 	case gpu != nil && fileMode:

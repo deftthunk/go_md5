@@ -4,6 +4,8 @@ x86-64 CLI that hashes strings with MD5 and stops at the first full match agains
 
 CPU is always available. Strings of 0-50 bytes are hashed eight at a time with AVX2, or sixteen at a time when the CPU has AVX-512. Longer strings use scalar `crypto/md5`. If an OpenCL GPU can be loaded at runtime, batches go there instead. A discrete GPU is preferred over an integrated one, and it is fed with large overlapped batches. A missing loader, driver, or GPU falls back to the CPU unless a GPU was requested.
 
+`-r rules.txt` applies a hashcat rule file to each input string before hashing. A rule is an ordered list of at most 31 byte operations. Rejects are skipped, not hashed. The printed match is the mutated bytes, not the original line. Rules run on the GPU when one is selected: the word list and the compiled rules are uploaded, and each work-item is one word/rule pair. Words longer than 256 bytes are rejected, matching hashcat. Memory rules (`M`, `4`, `6`, `X`, `Q`) and class rules (`~`) are rejected at load time.
+
 ## Requirements
 
 - x86-64-v3 (AVX, AVX2, BMI1, BMI2, FMA)
@@ -38,6 +40,7 @@ A match is printed to stdout and the process exits. The hot path compares the fu
 
 ```bash
 go_md5 -f words.txt target.md5
+go_md5 -r rules/best66.rule -f words.txt target.md5
 go_md5 -device cpu target.md5 alpha beta
 go_md5 -list-devices
 ```
