@@ -19,17 +19,24 @@ type progress struct {
 	once    sync.Once
 	mu      sync.Mutex
 	width   int
-	lastN   uint64
-	lastT   time.Time
+	hist    []rateSample
 }
 
+type rateSample struct {
+	t time.Time
+	n uint64
+}
+
+const rateWindow = 60 * time.Second
+
 func startProgress(total uint64, out io.Writer) *progress {
+	now := time.Now()
 	p := &progress{
 		total:   total,
 		out:     out,
 		stop:    make(chan struct{}),
 		stopped: make(chan struct{}),
-		lastT:   time.Now(),
+		hist:    []rateSample{{t: now, n: 0}},
 	}
 	go p.loop()
 	return p
@@ -72,10 +79,9 @@ func (p *progress) render(final bool) {
 	defer p.mu.Unlock()
 	now := time.Now()
 	done := p.done.Load()
-	rate := hashRate(done-p.lastN, now.Sub(p.lastT))
-	p.lastN = done
-	p.lastT = now
-	line := fmt.Sprintf("%d/%d - %d h/sec", done, p.total, rate)
+	rate := p.note(now, done)
+	left, ok := etaRemaining(done, p.total, rate)
+	line := fmt.Sprintf("%d/%d - %d h/sec - ETA %s", done, p.total, rate, formatETA(left, ok))
 	if pad := p.width - len(line); pad > 0 {
 		line += spaces(pad)
 	} else {
@@ -86,6 +92,54 @@ func (p *progress) render(final bool) {
 		return
 	}
 	fmt.Fprintf(p.out, "\r%s", line)
+}
+
+// note records a sample and returns the hash rate over the last 60 seconds.
+// Until that much history exists, the rate is the average since the first sample.
+func (p *progress) note(now time.Time, done uint64) uint64 {
+	p.hist = append(p.hist, rateSample{t: now, n: done})
+	cutoff := now.Add(-rateWindow)
+	drop := 0
+	for drop < len(p.hist)-1 && !p.hist[drop+1].t.After(cutoff) {
+		drop++
+	}
+	if drop > 0 {
+		p.hist = append([]rateSample(nil), p.hist[drop:]...)
+	}
+	oldest := p.hist[0]
+	return hashRate(done-oldest.n, now.Sub(oldest.t))
+}
+
+func etaRemaining(done, total, rate uint64) (time.Duration, bool) {
+	if done >= total {
+		return 0, true
+	}
+	if rate == 0 {
+		return 0, false
+	}
+	secs := float64(total-done) / float64(rate)
+	return time.Duration(secs * float64(time.Second)), true
+}
+
+func formatETA(d time.Duration, ok bool) string {
+	if !ok {
+		return "--"
+	}
+	if d < 0 {
+		d = 0
+	}
+	sec := int(d.Round(time.Second) / time.Second)
+	h := sec / 3600
+	m := (sec % 3600) / 60
+	s := sec % 60
+	switch {
+	case h > 0:
+		return fmt.Sprintf("%dh%02dm%02ds", h, m, s)
+	case m > 0:
+		return fmt.Sprintf("%dm%02ds", m, s)
+	default:
+		return fmt.Sprintf("%ds", s)
+	}
 }
 
 func hashRate(delta uint64, elapsed time.Duration) uint64 {

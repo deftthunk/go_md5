@@ -33,7 +33,7 @@ go_md5 [flags] <index-file> [string...]
 Input strings come from remaining arguments, `-f file` (one per line, trailing CR stripped), or stdin when neither is given. `-f` maps the file and hashes it in place, so the whole file does not have to be copied into the Go heap. It prints a single stderr progress line once a second:
 
 ```text
-1230/5000 - 83 h/sec
+1230/5000 - 83 h/sec - ETA 45s
 ```
 
 A match is printed to stdout and the process exits. The hot path compares the full digest. A GPU hit is recomputed with `crypto/md5` before it is accepted.
